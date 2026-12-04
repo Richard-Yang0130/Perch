@@ -25,11 +25,6 @@ extension StatusItemController {
     func wireAgentTaskStatus() {
         self.agentTaskStatus.onChange = { [weak self] in
             self?.notchSurfaces?.refreshAll()
-            if let attention = self?.agentTaskStatus.currentAttention {
-                self?.notchSurfaces?.present(attention)
-            } else {
-                self?.notchSurfaces?.collapseAttention()
-            }
         }
         self.synchronizeAgentTaskStatusForSettingsChange()
     }

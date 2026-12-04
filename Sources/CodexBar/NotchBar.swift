@@ -29,6 +29,15 @@ struct NotchBarContentSnapshot {
     var activeSession: AgentTaskSessionState?
     var pendingApproval: AgentTaskPendingApproval?
     var hidePersonalInfo: Bool
+
+    var automaticAttention: NotchSurfaceAttention? {
+        if let approval = self.pendingApproval {
+            return NotchSurfaceAttention(id: "approval:\(approval.id)", scene: .approval)
+        }
+        guard let attention = self.attention, let scene = IslandScenePolicy.autoRaise(for: attention.status)
+        else { return nil }
+        return NotchSurfaceAttention(id: "event:\(attention.event.provider.rawValue):\(attention.id)", scene: scene)
+    }
 }
 
 struct NotchQuotaSummary: Equatable {
@@ -148,7 +157,6 @@ enum NotchGeometry {
     static let dormantBottomGrab: CGFloat = 8
     static let lightShelfHeight: CGFloat = 8
     static let simulatedAnchorSize = CGSize(width: 84, height: 20)
-    static let simulatedTopGap: CGFloat = 6
     /// Forgiveness margin so a slightly wandering pointer does not collapse the panel.
     static let hoverGrace: CGFloat = IslandShellMetrics.hoverGrace
 
@@ -156,7 +164,6 @@ enum NotchGeometry {
         screenFrame: CGRect,
         leftArea: CGRect?,
         rightArea: CGRect?,
-        menuBarHeight: CGFloat = 0,
         stageWidth: CGFloat = Self.stageWidth,
         stageHeight: CGFloat = Self.stageHeight)
         -> NotchBarLayout?
@@ -164,11 +171,11 @@ enum NotchGeometry {
         let physicalNotch = self.physicalNotch(leftArea: leftArea, rightArea: rightArea)
         let anchorRect = physicalNotch ?? CGRect(
             x: screenFrame.midX - self.simulatedAnchorSize.width / 2,
-            y: screenFrame.maxY - max(0, menuBarHeight) - self.simulatedTopGap - self.simulatedAnchorSize.height,
+            y: screenFrame.maxY - self.simulatedAnchorSize.height,
             width: self.simulatedAnchorSize.width,
             height: self.simulatedAnchorSize.height)
         let hasPhysicalNotch = physicalNotch != nil
-        let surfaceTop = hasPhysicalNotch ? screenFrame.maxY : anchorRect.maxY
+        let surfaceTop = screenFrame.maxY
 
         let dormantWidth = min(anchorRect.width + self.dormantSideGrab * 2, screenFrame.width)
         let dormantHeight = min(anchorRect.height + self.dormantBottomGrab, screenFrame.height)
@@ -211,8 +218,7 @@ enum NotchGeometry {
         self.layout(
             screenFrame: screen.frame,
             leftArea: screen.auxiliaryTopLeftArea,
-            rightArea: screen.auxiliaryTopRightArea,
-            menuBarHeight: max(0, screen.frame.maxY - screen.visibleFrame.maxY))
+            rightArea: screen.auxiliaryTopRightArea)
     }
 }
 
@@ -467,20 +473,17 @@ extension NotchBarState {
 // MARK: - Controller
 
 @MainActor
-final class NotchBarController: NSObject {
-    let displayID: CGDirectDisplayID
-    private let makeContent: @MainActor () -> NotchBarContentSnapshot
+final class NotchBarController: NSObject, NotchSurface {
     private let onRefresh: @MainActor () -> Void
     private let onSettings: @MainActor () -> Void
     private let onSelectProvider: @MainActor (UsageProvider) -> Void
     private let onOpenTask: @MainActor (IslandSessionCard) -> Bool
     private let onDecideApproval: @MainActor (IslandApprovalRequest, AgentTaskApprovalAction) async -> Bool
-    private let onDismissAttention: @MainActor () -> Void
     private let refreshMonitor: MenuCardRefreshMonitor?
     private let launchOptions = IslandShellLaunchOptions.current
     private let state = NotchBarState()
     private let panel: NotchBarPanel
-    private var screen: NSScreen
+    private var screenFrame: CGRect
     private var layout: NotchBarLayout?
     private var eventMonitors: [Any] = []
     private var pointerWatchdog: Timer?
@@ -493,7 +496,9 @@ final class NotchBarController: NSObject {
     private var hoverZone: CGRect = .zero
     private var lastCollapsedAt: Date?
     private var scenePresentedAt = Date()
-    private var presentedAttention = IslandPresentedAttention()
+    private var automaticAttention: NotchSurfaceAttention?
+    private var presentedAttentionID: String?
+    private var isAutomaticallyExpanded = false
     private var lastPointerLocation = CGPoint(x: CGFloat.infinity, y: CGFloat.infinity)
     private var lastFullscreenCheckAt = Date.distantPast
     private var cachedFullscreen = false
@@ -506,38 +511,24 @@ final class NotchBarController: NSObject {
         self.state.scene.isExpanded
     }
 
-    var screenFrame: CGRect {
-        self.screen.frame
-    }
-
-    var isOnMainScreen: Bool {
-        self.screen === NSScreen.main
-    }
-
     init(
-        displayID: CGDirectDisplayID,
-        screen: NSScreen,
-        layout: NotchBarLayout,
+        display: NotchSurfaceDisplay,
         refreshMonitor: MenuCardRefreshMonitor?,
-        makeContent: @escaping @MainActor () -> NotchBarContentSnapshot,
         onRefresh: @escaping @MainActor () -> Void,
         onSettings: @escaping @MainActor () -> Void,
         onSelectProvider: @escaping @MainActor (UsageProvider) -> Void,
         onOpenTask: @escaping @MainActor (IslandSessionCard) -> Bool,
-        onDecideApproval: @escaping @MainActor (IslandApprovalRequest, AgentTaskApprovalAction) async -> Bool,
-        onDismissAttention: @escaping @MainActor () -> Void)
+        onDecideApproval: @escaping @MainActor (IslandApprovalRequest, AgentTaskApprovalAction) async -> Bool)
     {
-        self.displayID = displayID
-        self.screen = screen
+        let layout = display.layout
+        self.screenFrame = display.frame
         self.layout = layout
         self.refreshMonitor = refreshMonitor
-        self.makeContent = makeContent
         self.onRefresh = onRefresh
         self.onSettings = onSettings
         self.onSelectProvider = onSelectProvider
         self.onOpenTask = onOpenTask
         self.onDecideApproval = onDecideApproval
-        self.onDismissAttention = onDismissAttention
         self.panel = NotchBarPanel(
             contentRect: NSRect(x: 0, y: 0, width: 200, height: 40),
             styleMask: [.borderless, .nonactivatingPanel],
@@ -566,7 +557,6 @@ final class NotchBarController: NSObject {
             self.panel.orderFrontRegardless()
         }
         self.installEventMonitors()
-        self.refreshPillContent()
         self.refreshHoverZone()
     }
 
@@ -618,14 +608,13 @@ final class NotchBarController: NSObject {
                     let delivered = await self.onDecideApproval(request, action)
                     guard !Task.isCancelled else { return }
                     self.approvalSubmissionTask = nil
-                    self.refreshPillContent()
                     if !delivered {
                         self.state.failedApproval = request
                         self.setScene(.approval)
                     } else if self.state.pendingApproval == nil {
                         self.acknowledge(L("island_approval_sent") + " · " + Self.acknowledgement(for: action))
-                    } else {
-                        self.setScene(.approval)
+                    } else if self.automaticAttention?.scene != .approval {
+                        self.collapseNow(allowPendingApproval: true)
                     }
                 }
             },
@@ -654,26 +643,30 @@ final class NotchBarController: NSObject {
 
     // MARK: - Public API
 
-    func update(screen: NSScreen, layout: NotchBarLayout) {
-        self.screen = screen
+    func update(display: NotchSurfaceDisplay) {
+        let layout = display.layout
+        self.screenFrame = display.frame
         let isNewLayout = self.layout != layout
         self.layout = layout
         self.state.notchSize = layout.anchorRect.size
         self.state.hasPhysicalNotch = layout.hasPhysicalNotch
         if isNewLayout {
+            self.lastFullscreenCheckAt = .distantPast
             self.applyPanelFrame()
         }
         if !self.panel.isVisible {
             self.panel.orderFrontRegardless()
         }
         self.installEventMonitors()
-        self.refreshPillContent()
         self.refreshHoverZone()
     }
 
-    func refreshPillContent() {
+    func refreshContent(
+        _ content: NotchBarContentSnapshot,
+        automaticAttention: NotchSurfaceAttention?)
+    {
         guard self.isActive else { return }
-        let content = self.makeContent()
+        self.automaticAttention = automaticAttention
         // Reuse the menu card's freeze so a manual refresh does not blank the panel mid-flight.
         let card = content.cardModel.map {
             self.refreshMonitor?.model(for: content.cardProvider, fallback: $0) ?? $0
@@ -704,15 +697,8 @@ final class NotchBarController: NSObject {
         self.refreshHoverZone()
     }
 
-    func refreshContent() {
-        self.refreshPillContent()
-    }
-
-    func present(_ attention: AgentTaskAttention) {
-        self.raiseSceneIfNeeded(attention: attention)
-    }
-
     func collapseForExternalAttention() {
+        guard self.isAutomaticallyExpanded else { return }
         self.collapseNow(allowPendingApproval: true)
     }
 
@@ -758,33 +744,18 @@ final class NotchBarController: NSObject {
     ///
     /// Ordinary `running` never interrupts — that is the entire point of the ambient state, and the
     /// reason this is a policy table instead of "expand whenever something changed".
-    private var attentionKey: String? {
-        if let approval = self.state.pendingApproval { return "approval:\(approval.id)" }
-        return self.state.attention.map { "event:\($0.event.provider.rawValue):\($0.id)" }
-    }
-
-    private func raiseSceneIfNeeded(attention: AgentTaskAttention? = nil) {
-        guard !self.launchOptions.isFixture, self.state.failedApproval == nil else { return }
-        // A blocking request beats any telemetry-derived guess: something is literally waiting.
-        let raised: IslandScene
-        if self.state.pendingApproval != nil {
-            raised = .approval
-        } else if let scene = IslandScenePolicy.autoRaise(for: attention?.status ?? self.state.attention?.status) {
-            raised = scene
-        } else {
-            return
-        }
-        guard IslandScenePolicy.canPresentAttention(raised, from: self.state.scene),
-              NotchSurfaceVisibilityPolicy.shouldExpand(
-                  trigger: .taskAttention,
-                  isFullscreen: self.isFullscreen())
+    private func raiseSceneIfNeeded() {
+        guard !self.launchOptions.isFixture,
+              self.state.failedApproval == nil,
+              let attention = self.automaticAttention,
+              self.presentedAttentionID != attention.id,
+              IslandScenePolicy.canPresentAttention(attention.scene, from: self.state.scene),
+              NotchSurfaceVisibilityPolicy.shouldExpand(trigger: .taskAttention, isFullscreen: self.isFullscreen())
         else { return }
-        let key = self.state.pendingApproval == nil
-            ? attention.map { "event:\($0.event.provider.rawValue):\($0.id)" } ?? self.attentionKey
-            : self.attentionKey
-        guard let key, self.presentedAttention.markIfNew(key) else { return }
+        self.presentedAttentionID = attention.id
         self.openedByHover = false
-        self.setScene(raised)
+        self.setScene(attention.scene)
+        self.isAutomaticallyExpanded = true
         self.startPointerWatchdog()
     }
 
@@ -874,6 +845,7 @@ final class NotchBarController: NSObject {
             width: shell.totalWidth,
             height: shell.height)
         self.hoverZone = IslandShellInteractionPolicy.hoverZone(visibleBounds: visibleBounds)
+            .intersection(layout.stageFrame)
     }
 
     private func updatePanelMouseEventPolicy(pointerLocation: CGPoint) {
@@ -962,7 +934,7 @@ final class NotchBarController: NSObject {
         guard !self.launchOptions.isFixture else { return }
         guard allowPendingApproval || self.canAutomaticallyCollapse else { return }
         guard self.state.scene != .compact, self.state.scene != .dormant else { return }
-        if let key = self.attentionKey { _ = self.presentedAttention.markIfNew(key) }
+        if let attention = self.automaticAttention { self.presentedAttentionID = attention.id }
         self.lastCollapsedAt = Date()
         self.setScene(.compact)
     }
@@ -970,6 +942,7 @@ final class NotchBarController: NSObject {
     /// Single funnel for phase changes so the cached hit-box can never fall out of sync with the
     /// silhouette the user actually sees.
     private func setScene(_ scene: IslandScene) {
+        self.isAutomaticallyExpanded = false
         if self.state.scene != scene { self.scenePresentedAt = Date() }
         if !scene.isExpanded { self.openedByHover = false }
         withAnimation(IslandShellMotion.container(reduceMotion: self.state.reduceMotion)) {
@@ -1004,7 +977,7 @@ final class NotchBarController: NSObject {
             return self.cachedFullscreen
         }
         self.lastFullscreenCheckAt = now
-        self.cachedFullscreen = NotchFullscreenDetector.isFullscreen(on: self.screen)
+        self.cachedFullscreen = NotchFullscreenDetector.isFullscreen(on: self.screenFrame)
         return self.cachedFullscreen
     }
 

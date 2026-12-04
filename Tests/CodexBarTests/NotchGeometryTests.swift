@@ -61,16 +61,16 @@ struct NotchGeometryTests {
     }
 
     @Test
-    func `notchless layout creates a centered floating anchor below the menu bar`() throws {
+    func `notchless layout centers the island at the top edge of the screen`() throws {
         let layout = try #require(NotchGeometry.layout(
             screenFrame: CGRect(x: 0, y: 0, width: 1440, height: 932),
             leftArea: nil,
-            rightArea: nil,
-            menuBarHeight: 25))
+            rightArea: nil))
 
         #expect(!layout.hasPhysicalNotch)
         #expect(layout.anchorRect.midX == 720)
-        #expect(abs(layout.anchorRect.maxY - (932 - 25 - 6)) < 0.0001)
+        #expect(layout.anchorRect.maxY == 932)
+        #expect(layout.stageFrame.maxY == 932)
     }
 
     @Test
@@ -78,11 +78,10 @@ struct NotchGeometryTests {
         let layout = try #require(NotchGeometry.layout(
             screenFrame: CGRect(x: 1920, y: -200, width: 2560, height: 1440),
             leftArea: nil,
-            rightArea: nil,
-            menuBarHeight: 25))
+            rightArea: nil))
 
         #expect(layout.anchorRect.midX == 3200)
-        #expect(abs(layout.anchorRect.maxY - (1240 - 25 - 6)) < 0.0001)
+        #expect(layout.anchorRect.maxY == 1240)
         #expect(layout.stageFrame.minX >= 1920)
         #expect(layout.stageFrame.minY >= -200)
     }

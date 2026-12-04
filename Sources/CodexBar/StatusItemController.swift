@@ -1048,7 +1048,7 @@ extension StatusItemController {
 // MARK: - Dynamic Island (notch) support
 
 extension StatusItemController {
-    /// True while the Dynamic Island is the active display surface (menu-bar screen is notched).
+    /// True while there is an island on at least one display.
     /// When active, classic NSStatusItem icons are hidden in favor of the centered notch pill.
     var notchDisplayActive: Bool {
         self.notchSurfaces?.isActive ?? false
@@ -1068,32 +1068,26 @@ extension StatusItemController {
             return
         }
         if self.notchSurfaces == nil {
-            self.notchSurfaces = NotchSurfaceCoordinator { [weak self] displayID, screen, layout in
-                guard let self else { preconditionFailure("StatusItemController released") }
-                return NotchBarController(
-                    displayID: displayID,
-                    screen: screen,
-                    layout: layout,
-                    refreshMonitor: self.menuCardRefreshMonitor,
-                    makeContent: { [weak self] in
-                        self?.notchBarContentSnapshot() ?? Self.emptyNotchBarContentSnapshot
-                    },
-                    onRefresh: { [weak self] in self?.refreshNow() },
-                    onSettings: { [weak self] in self?.showSettingsGeneral() },
-                    onSelectProvider: { [weak self] provider in
-                        self?.selectedMenuProvider = provider
-                        self?.notchSurfaces?.refreshAll()
-                    },
-                    onOpenTask: { [weak self] card in
-                        self?.openAgentTask(provider: card.provider, sessionID: card.sessionID) ?? false
-                    },
-                    onDecideApproval: { [weak self] request, action in
-                        await self?.agentTaskApprovals.submit(id: request.id, action: action) ?? false
-                    },
-                    onDismissAttention: { [weak self] in
-                        self?.agentTaskStatus.dismissCurrentAttention()
-                    })
-            }
+            self.notchSurfaces = NotchSurfaceCoordinator(
+                makeContent: { [weak self] in self?.notchBarContentSnapshot() ?? Self.emptyNotchBarContentSnapshot },
+                makeController: { [weak self] display in
+                    guard let self else { preconditionFailure("StatusItemController released") }
+                    return NotchBarController(
+                        display: display,
+                        refreshMonitor: self.menuCardRefreshMonitor,
+                        onRefresh: { [weak self] in self?.refreshNow() },
+                        onSettings: { [weak self] in self?.showSettingsGeneral() },
+                        onSelectProvider: { [weak self] provider in
+                            self?.selectedMenuProvider = provider
+                            self?.notchSurfaces?.refreshAll()
+                        },
+                        onOpenTask: { [weak self] card in
+                            self?.openAgentTask(provider: card.provider, sessionID: card.sessionID) ?? false
+                        },
+                        onDecideApproval: { [weak self] request, action in
+                            await self?.agentTaskApprovals.submit(id: request.id, action: action) ?? false
+                        })
+                })
         }
         self.notchSurfaces?.reconcileScreens()
     }

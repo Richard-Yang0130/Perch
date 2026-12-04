@@ -42,7 +42,7 @@ enum NotchFullscreenDetector {
     }
 
     @MainActor
-    static func isFullscreen(on screen: NSScreen) -> Bool {
+    static func isFullscreen(on screenFrame: CGRect) -> Bool {
         guard let application = NSWorkspace.shared.frontmostApplication,
               let windowInfo = CGWindowListCopyWindowInfo(
                   [.optionOnScreenOnly, .excludeDesktopElements],
@@ -67,22 +67,52 @@ enum NotchFullscreenDetector {
                 y: primaryMaxY - quartzFrame.maxY,
                 width: quartzFrame.width,
                 height: quartzFrame.height)
-            return self.coversDisplay(windowFrame: appKitFrame, screenFrame: screen.frame)
+            return self.coversDisplay(windowFrame: appKitFrame, screenFrame: screenFrame)
         }
     }
 }
 
+struct NotchSurfaceDisplay {
+    let id: CGDirectDisplayID
+    let frame: CGRect
+    let layout: NotchBarLayout
+}
+
+struct NotchSurfaceAttention {
+    let id: String
+    let scene: IslandScene
+}
+
+@MainActor
+protocol NotchSurface: AnyObject {
+    var expansionOriginInScreen: CGPoint? { get }
+
+    func update(display: NotchSurfaceDisplay)
+    func refreshContent(_ content: NotchBarContentSnapshot, automaticAttention: NotchSurfaceAttention?)
+    func collapseForExternalAttention()
+    func collapseAttention()
+    func toggle()
+    func teardown()
+}
+
 @MainActor
 final class NotchSurfaceCoordinator {
-    typealias ControllerFactory = @MainActor (
-        CGDirectDisplayID,
-        NSScreen,
-        NotchBarLayout) -> NotchBarController
+    typealias ControllerFactory = @MainActor (NotchSurfaceDisplay) -> any NotchSurface
 
-    private var controllers: [CGDirectDisplayID: NotchBarController] = [:]
+    private struct AttentionRoute {
+        let attentionID: String
+        var displayID: CGDirectDisplayID?
+    }
+
+    private var controllers: [CGDirectDisplayID: any NotchSurface] = [:]
+    private var displays: [NotchSurfaceDisplay] = []
+    private var attentionRoute: AttentionRoute?
+    private var routedAttention = IslandPresentedAttention()
+    private let makeContent: @MainActor () -> NotchBarContentSnapshot
     private let makeController: ControllerFactory
 
-    init(makeController: @escaping ControllerFactory) {
+    init(makeContent: @escaping @MainActor () -> NotchBarContentSnapshot, makeController: @escaping ControllerFactory) {
+        self.makeContent = makeContent
         self.makeController = makeController
     }
 
@@ -91,52 +121,59 @@ final class NotchSurfaceCoordinator {
     }
 
     func reconcileScreens(_ screens: [NSScreen] = NSScreen.screens) {
-        let pairs: [(CGDirectDisplayID, (NSScreen, NotchBarLayout))] = screens.compactMap { screen in
+        let displays = screens.compactMap { screen -> NotchSurfaceDisplay? in
             guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber,
-                  CGDisplayIsBuiltin(number.uint32Value) != 0,
                   let layout = NotchGeometry.layout(on: screen)
             else { return nil }
-            return (number.uint32Value, (screen, layout))
+            return NotchSurfaceDisplay(id: number.uint32Value, frame: screen.frame, layout: layout)
         }
-        let desired = Dictionary(uniqueKeysWithValues: pairs)
+        self.reconcileDisplays(displays)
+    }
+
+    func reconcileDisplays(_ displays: [NotchSurfaceDisplay]) {
+        self.displays = displays
+        let desired = Dictionary(uniqueKeysWithValues: displays.map { ($0.id, $0) })
         let change = NotchSurfaceReconciler.diff(
             existing: Set(self.controllers.keys),
             desired: Set(desired.keys))
+
+        if let displayID = self.attentionRoute?.displayID, desired[displayID] == nil {
+            self.attentionRoute?.displayID = nil
+        }
 
         for id in change.removed {
             self.controllers.removeValue(forKey: id)?.teardown()
         }
         for id in change.retained {
-            guard let value = desired[id] else { continue }
-            self.controllers[id]?.update(screen: value.0, layout: value.1)
+            guard let display = desired[id] else { continue }
+            self.controllers[id]?.update(display: display)
         }
         for id in change.added {
-            guard let value = desired[id] else { continue }
-            self.controllers[id] = self.makeController(id, value.0, value.1)
+            guard let display = desired[id] else { continue }
+            self.controllers[id] = self.makeController(display)
         }
+        self.refreshAll()
     }
 
-    func refreshAll() {
-        self.controllers.values.forEach { $0.refreshContent() }
+    func refreshAll(pointer: CGPoint = NSEvent.mouseLocation) {
+        guard self.isActive else { return }
+        let content = self.makeContent()
+        let attention = content.automaticAttention
+        let previousDisplayID = self.attentionRoute?.displayID
+        self.routeAttention(attention, pointer: pointer)
+        let targetDisplayID = self.attentionRoute?.displayID
+
+        if let previousDisplayID, let targetDisplayID, previousDisplayID != targetDisplayID {
+            self.controllers[previousDisplayID]?.collapseForExternalAttention()
+        }
+        for (id, controller) in self.controllers {
+            controller.refreshContent(content, automaticAttention: id == targetDisplayID ? attention : nil)
+            if attention == nil { controller.collapseAttention() }
+        }
     }
 
     func toggle(pointer: CGPoint = NSEvent.mouseLocation) {
         self.targetController(pointer: pointer)?.toggle()
-    }
-
-    func present(_ attention: AgentTaskAttention, pointer: CGPoint = NSEvent.mouseLocation) {
-        let target = self.targetController(pointer: pointer)
-        for controller in self.controllers.values {
-            if controller === target {
-                controller.present(attention)
-            } else {
-                controller.collapseForExternalAttention()
-            }
-        }
-    }
-
-    func collapseAttention() {
-        self.controllers.values.forEach { $0.collapseAttention() }
     }
 
     func expansionOrigin(pointer: CGPoint = NSEvent.mouseLocation) -> CGPoint? {
@@ -146,11 +183,35 @@ final class NotchSurfaceCoordinator {
     func teardown() {
         self.controllers.values.forEach { $0.teardown() }
         self.controllers.removeAll()
+        self.displays.removeAll()
+        self.attentionRoute = nil
+        self.routedAttention = IslandPresentedAttention()
     }
 
-    private func targetController(pointer: CGPoint) -> NotchBarController? {
-        self.controllers.values.first { $0.screenFrame.contains(pointer) }
-            ?? self.controllers.values.first { $0.isOnMainScreen }
-            ?? self.controllers.values.first
+    private func targetController(pointer: CGPoint) -> (any NotchSurface)? {
+        self.targetDisplay(pointer: pointer).flatMap { self.controllers[$0.id] }
+    }
+
+    private func targetDisplay(pointer: CGPoint) -> NotchSurfaceDisplay? {
+        self.displays.first { $0.frame.contains(pointer) } ?? self.displays.first
+    }
+
+    private func routeAttention(_ attention: NotchSurfaceAttention?, pointer: CGPoint) {
+        guard let attention else {
+            self.attentionRoute = nil
+            return
+        }
+        if self.attentionRoute?.attentionID == attention.id {
+            if self.attentionRoute?.displayID == nil, attention.scene == .approval {
+                self.attentionRoute?.displayID = self.displays.first?.id
+            }
+            return
+        }
+
+        self.attentionRoute = nil
+        // A refresh or a return to the front of the queue must not move an existing alert.
+        guard let display = self.targetDisplay(pointer: pointer), self.routedAttention.markIfNew(attention.id)
+        else { return }
+        self.attentionRoute = AttentionRoute(attentionID: attention.id, displayID: display.id)
     }
 }
